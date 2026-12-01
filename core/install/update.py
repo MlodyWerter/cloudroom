@@ -25,6 +25,8 @@ import urllib.request
 ROOT = Path('/usr/local/lib/cloudroom')
 BINARY = ROOT / 'cloudroom'
 FILES = ('configure.py', 'agent-home.py', 'previews.py', 'update.py')
+SANDBOX_FILES = ('Dockerfile', 'build.sh')  # install/sandbox/, under ROOT / 'sandbox'
+POLICY = Path('/etc/cloudroom/storage.json')
 STATE = Path('/var/lib/cloudroom-update')
 BACKUPS = Path('/var/backups/cloudroom')
 GUIDE = Path('/etc/systemd/system/cloudroom.service.d/40-machine-instructions.conf')
@@ -190,6 +192,43 @@ def copy_release(stage, manifest):
     for name in FILES:
         write(ROOT / name, (stage / 'install' / name).read_bytes(), 0o644)
     write(BINARY, (stage / 'cloudroom').read_bytes(), 0o755)
+
+
+def sandbox_image(stage, manifest):
+    """One container per session (adr/0002): before the swap, installs this release's image recipe and builds its
+    image as the service account, which Core drives the engine with. Returns storage.json naming the new image, for
+    after the swap, or None without a `sandbox` entry. Containers made from then on use it; stopped ones are made
+    again on their next start (runtime/sandbox.rs `SETTINGS`)."""
+    policy = json.loads(POLICY.read_text()) if POLICY.is_file() else {}
+    entry = policy.get('sandbox')
+    if not entry:
+        return None
+    source = stage / 'install' / 'sandbox'
+    (ROOT / 'sandbox').mkdir(mode=0o755, exist_ok=True)
+    for name in SANDBOX_FILES:
+        write(ROOT / 'sandbox' / name, (source / name).read_bytes(), 0o755 if name.endswith('.sh') else 0o644)
+    image = f"cloudroom-sandbox:{manifest['version']}"
+    if entry.get('image') != image:
+        uid, gid = policy['agent_uid'], policy['agent_gid']
+        run('runuser', '-u', 'cloudroom', '--', str(ROOT / 'sandbox' / 'build.sh'), entry['engine'], image,
+            str(uid), str(gid), cwd='/', timeout=1800)
+    return {**policy, 'sandbox': {**entry, 'image': image}}
+
+
+def write_policy(policy):
+    """storage.json keeps its owner (the service account) and mode."""
+    current = POLICY.stat()
+    fd, temp = tempfile.mkstemp(dir=POLICY.parent, prefix='.storage-')
+    try:
+        with os.fdopen(fd, 'w') as file:
+            json.dump(policy, file)
+            file.flush()
+            os.fchown(file.fileno(), current.st_uid, current.st_gid)
+            os.fchmod(file.fileno(), current.st_mode & 0o777)
+            os.fsync(file.fileno())
+        os.replace(temp, POLICY)
+    finally:
+        Path(temp).unlink(missing_ok=True)
 
 
 def guard_guide():
@@ -379,6 +418,9 @@ def upgrade(stage, manifest):
         return record(target=target, result='waiting', reason=reason)
     notes = []
     optional('Claude Code', lambda: ensure_claude(values), notes)  # Before the gate: users wait only for the swap.
+    built = []  # Before the gate too; a failed build keeps the old image.
+    optional('sandbox image', lambda: built.append(sandbox_image(stage, manifest)), notes)
+    sandbox = built[0] if built else None
     try:
         gate(values, True)
         time.sleep(2)
@@ -389,12 +431,14 @@ def upgrade(stage, manifest):
         backup = BACKUPS / f'auto-{time.strftime("%Y%m%d-%H%M%S")}-{old[:12]}'
         backup.mkdir(mode=0o700, parents=True)
         had_previews = preview_state(values).exists()
-        for path in [BINARY, *(ROOT / name for name in FILES)]:
+        for path in [BINARY, *(ROOT / name for name in FILES), POLICY]:
             if path.exists():
                 shutil.copy2(path, backup / path.name)
         try:
             run('systemctl', 'stop', 'cloudroom.service')
             copy_release(stage, manifest)
+            if sandbox:
+                write_policy(sandbox)
             guard_guide()
             optional('previews', lambda: previews(values), notes)
             verify(values, before, manifest['sha256'], manifest.get('features', []), start())
@@ -409,6 +453,8 @@ def upgrade(stage, manifest):
                 for name in ('cloudroom', *FILES):
                     if (backup / name).is_file():
                         write(ROOT / name, (backup / name).read_bytes(), 0o755 if name == 'cloudroom' else 0o644)
+                if sandbox:
+                    write_policy(json.loads((backup / POLICY.name).read_text()))
                 verify(values, before, old, [], start())
                 record(target=target, result='rolled_back', error=str(error)[:500], backup=str(backup))
             except Exception as recovery:

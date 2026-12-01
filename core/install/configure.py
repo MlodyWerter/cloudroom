@@ -91,7 +91,7 @@ def sandbox_options(arguments):
         raise SandboxError('--sandbox must be docker or podman')
     sandbox = {'engine': options['--sandbox']}
     if '--sandbox-memory' in options:
-        if not re.fullmatch(r'[0-9]+[bkmg]?', options['--sandbox-memory']):
+        if not re.fullmatch(r'[0-9]+[bkmgBKMG]?', options['--sandbox-memory']):
             raise SandboxError('--sandbox-memory takes a size such as 2g')
         sandbox['memory'] = options['--sandbox-memory']
     if '--sandbox-cpus' in options:

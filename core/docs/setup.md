@@ -224,13 +224,7 @@ What `configure.py` does:
 - Runs `docker info` as `cloudroom`, then builds the image as `cloudroom`, so it lands in the store Core uses. The tag is `cloudroom-sandbox:<core version>`. It is Debian 13 with Node.js 24, git, Chromium, Xvfb, D-Bus, AT-SPI, openbox and Cua Driver, plus an agent user with the host agent's UID and GID and passwordless sudo.
 - Writes the `sandbox` entry into `/etc/cloudroom/storage.json` and keeps everything else in it. See [the entry](storage.md#sandbox-one-container-per-session). Running it again with the same entry writes nothing but does rebuild the image.
 
-Install your harnesses where the container can see them. The agent home is mounted at the same path, so **install them in the agent home**. A global npm package under `/usr` or `/usr/local`, as in step 1, does not work in a container: only the one file `CLOUDROOM_CODEX_BINARY` points to is mounted, not the package around it. For example:
-
-```sh
-sudo -u cloudroom-agent -H npm install --global --prefix /home/cloudroom-agent/.local @openai/codex@0.154.0
-```
-
-Then point `CLOUDROOM_CODEX_BINARY` at `/home/cloudroom-agent/.local/bin/codex` and restart. A harness home outside the agent home (such as `CLOUDROOM_CODEX_HOME`) is mounted too.
+Harnesses installed as in step 1 work unchanged. A harness in a system folder (`/usr`, `/usr/local`) is mounted alone, without the folder around it: a single binary as its file, an npm package (`npm --global --prefix /usr/local`) as its package folder, and Core runs the package's own script inside. Anything else in the agent home is mounted with it. A harness home outside the agent home (such as `CLOUDROOM_CODEX_HOME`) is mounted too.
 
 ### Check it
 
@@ -269,14 +263,14 @@ Terminals opened in a session run in that session's container. Terminals without
 - The next prompt starts the same container again and resumes the conversation.
 - Close or archive removes it (`docker rm -f`), along with anything outside the mounts.
 - At Core start, every labelled container is stopped, and those whose thread is closed or archived are removed. At Core shutdown the containers keep running until the next start clears them.
-- Limits, image and mounts are fixed when a container is created. Changing `storage.json` or the image reaches a thread only after its container is removed, which a close does.
+- Limits, image and mounts are set when a container is created. Each container carries a hash of them; a stopped container whose settings changed (a new image after an upgrade, new limits) is made again on its next start. A running one keeps its own until it stops, at the latest when its session sleeps or Core restarts. Making it again drops what the agent installed outside its folders (for example with `apt`); project files and the agent home stay.
 
 ### What does not work, or is unverified
 
 - **Previews:** a dev server must listen on `0.0.0.0`; `127.0.0.1` gets a clear error, because Core dials the container's IP. Only [tunnel mode](previews.md#machines-without-inbound-ssh) (`previews.py --tunnel`) works. SSH-mode previews refuse container servers.
 - **OpenClaw** refuses to start, because its gateway runs on the host.
 - **Chromium** under Docker's default seccomp profile has not been tested here. If computer use cannot start the browser, that is the first thing to check.
-- **Upgrades do not rebuild the image yet** (`update.py` does not know about it, and does not install the image files). After an upgrade, run the `configure.py` line above again to build and tag the new image. Threads keep their old container until it is removed.
+- **Upgrades** (`update.py upgrade`) install the new image files and build `cloudroom-sandbox:<new version>` as `cloudroom` before Core stops, then point `storage.json` at it after the swap (and back on a rollback). A failed build is reported in the upgrade's notes and keeps the old image. This needs the release folder to include `install/sandbox/`.
 - The code was tested against a fake engine. No real Docker or Podman run has been done yet, so treat your first run as a test.
 
 ### Podman

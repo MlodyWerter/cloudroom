@@ -72,7 +72,7 @@ impl Sandbox {
                 && value.bytes().all(|b| b.is_ascii_graphic() && b != b'=')
         };
         let memory = self.memory.as_deref().is_none_or(|memory| {
-            let digits = memory.trim_end_matches(['b', 'k', 'm', 'g']);
+            let digits = memory.trim_end_matches(['b', 'k', 'm', 'g', 'B', 'K', 'M', 'G']);
             !digits.is_empty()
                 && memory.len() - digits.len() <= 1
                 && digits.bytes().all(|b| b.is_ascii_digit())

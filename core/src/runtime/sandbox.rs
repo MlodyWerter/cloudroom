@@ -20,6 +20,9 @@ use tokio::process::Command;
 
 /// Every container Core starts carries this label, set to its session ID. `clear` finds them by it.
 pub const LABEL: &str = "cloudroom.session";
+/// A hash of the rest of a container's `run` arguments. A stopped container whose settings changed since (an upgrade's
+/// image, new limits or mounts) is made again on its next start; a running one keeps its own until it stops.
+const SETTINGS: &str = "cloudroom.settings";
 /// Agent helpers (runtime/linux.rs) and Core's sockets (`mac.sock`, `preview.sock`) beside them. The folder, not the
 /// files, so sockets Core recreates show up.
 const AGENT_DIR: &str = "/run/cloudroom";
@@ -53,6 +56,28 @@ pub fn name(session: &str) -> String {
         })
         .collect();
     format!("cloudroom-{session}")
+}
+
+/// Folders the image has its own of.
+fn system(path: &Path) -> bool {
+    ["/usr", "/bin", "/sbin", "/lib"]
+        .iter()
+        .any(|system| path.starts_with(system))
+}
+
+/// The npm package folder holding `binary`: `node_modules/<name>` or `node_modules/@scope/<name>`.
+fn package(binary: &Path) -> Option<PathBuf> {
+    let parts: Vec<_> = binary.components().collect();
+    let at = parts
+        .iter()
+        .rposition(|part| part.as_os_str() == "node_modules")?;
+    let scoped = parts
+        .get(at + 1)?
+        .as_os_str()
+        .as_encoded_bytes()
+        .starts_with(b"@");
+    let end = at + if scoped { 3 } else { 2 };
+    (end < parts.len()).then(|| parts[..end].iter().collect())
 }
 
 /// The full `run` arguments (after the engine binary) for a session's container: `run -d --init --name ... --label
@@ -97,19 +122,35 @@ pub fn run_args(sandbox: &Sandbox, policy: &Policy, config: &Config, session: &s
             && let Some(folder) = binary.parent()
         {
             // A system folder would hide the image's own (its Node in /usr/local/bin, its Cua Driver beside Core):
-            // there only the binary goes in, at the path Core runs. The engine follows a symlinked source.
-            if [
-                Path::new("/usr"),
-                Path::new("/bin"),
-                Path::new("/sbin"),
-                Path::new("/lib"),
-            ]
-            .iter()
-            .any(|system| folder.starts_with(system))
-            {
-                mount(profile.binary.clone(), true);
-            } else {
+            // there only the binary goes in, or the npm package it belongs to (`npm --global --prefix /usr/local`
+            // links bin/codex into node_modules/@openai/codex, whose platform package npm may hoist beside it).
+            // `exec` runs such a link's target, since the link itself isn't mounted.
+            if !system(folder) {
                 mount(folder.to_owned(), true);
+            } else if let Some(package) = package(&binary) {
+                if let (Some(parent), Some(stem)) = (package.parent(), package.file_name()) {
+                    let mut stem = stem.to_owned();
+                    stem.push("-");
+                    let mut siblings: Vec<_> = fs::read_dir(parent)
+                        .into_iter()
+                        .flatten()
+                        .flatten()
+                        .filter(|entry| {
+                            entry
+                                .file_name()
+                                .as_encoded_bytes()
+                                .starts_with(stem.as_encoded_bytes())
+                        })
+                        .map(|entry| entry.path())
+                        .collect();
+                    siblings.sort();
+                    siblings
+                        .into_iter()
+                        .for_each(|sibling| mount(sibling, true));
+                }
+                mount(package, true);
+            } else {
+                mount(binary, true);
             }
         }
     }
@@ -127,7 +168,22 @@ pub fn run_args(sandbox: &Sandbox, policy: &Policy, config: &Config, session: &s
         "sleep".into(),
         "infinity".into(),
     ]);
+    let settings = format!("{SETTINGS}={}", settings(&args));
+    args.splice(7..7, ["--label".into(), settings]);
     args
+}
+
+/// State, host PID and settings of a container.
+const INSPECT: &str =
+    "{{.State.Status}} {{.State.Pid}} {{index .Config.Labels \"cloudroom.settings\"}}";
+
+/// The `SETTINGS` label's value for `run` arguments without it.
+fn settings(args: &[String]) -> String {
+    let digest = ring::digest::digest(&ring::digest::SHA256, args.join("\0").as_bytes());
+    digest.as_ref()[..8]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 /// Creates the session's container, or starts it when it exists stopped, and returns it running. Called by the session
@@ -142,14 +198,7 @@ pub async fn ensure(sandbox: &Sandbox, config: &Config, session: &str) -> io::Re
     for _ in 0..20 {
         let state = match engine(
             sandbox,
-            [
-                "inspect",
-                "--type",
-                "container",
-                "--format",
-                "{{.State.Status}} {{.State.Pid}}",
-                &name,
-            ],
+            ["inspect", "--type", "container", "--format", INSPECT, &name],
         )
         .await
         {
@@ -157,12 +206,21 @@ pub async fn ensure(sandbox: &Sandbox, config: &Config, session: &str) -> io::Re
             Err(e) if e.kind() == io::ErrorKind::NotFound => "missing 0".into(),
             Err(e) => return Err(e),
         };
-        let (status, pid) = state.trim().split_once(' ').unwrap_or((state.trim(), ""));
-        let pid: i32 = pid.parse().unwrap_or(0);
+        let mut fields = state.split_whitespace();
+        let (status, pid) = (fields.next().unwrap_or_default(), fields.next());
+        let pid: i32 = pid.and_then(|pid| pid.parse().ok()).unwrap_or(0);
+        let current = fields.next().unwrap_or_default();
+        let wanted = run_args(sandbox, policy, config, session);
+        let stale = !wanted
+            .iter()
+            .any(|arg| arg.strip_prefix(&format!("{SETTINGS}=")) == Some(current));
         let action: Vec<String> = match status {
             "running" if pid > 0 => return found(config, session, name, pid).await,
-            "missing" => run_args(sandbox, policy, config, session),
+            "missing" => wanted,
             // Podman's stopped states besides Docker's.
+            "created" | "exited" | "stopped" | "configured" | "initialized" if stale => {
+                vec!["rm".into(), "-f".into(), name.clone()]
+            }
             "created" | "exited" | "stopped" | "configured" | "initialized" => {
                 vec!["start".into(), name.clone()]
             }
@@ -263,7 +321,7 @@ pub fn exec(
         }
     }
     exec.arg(&container.name)
-        .arg(command.get_program())
+        .arg(program(command.get_program()))
         .args(command.get_args())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -441,6 +499,23 @@ fn base(sandbox: &Sandbox) -> io::Result<Command> {
     Ok(command)
 }
 
+/// A link in a system folder to a file elsewhere in one (an npm package's bin) isn't mounted: `run_args` mounts the
+/// target, so run that.
+fn program(program: &std::ffi::OsStr) -> std::ffi::OsString {
+    let path = Path::new(program);
+    match fs::canonicalize(path) {
+        Ok(target)
+            if path.is_absolute()
+                && path.is_symlink()
+                && path.parent().is_some_and(system)
+                && system(&target) =>
+        {
+            target.into_os_string()
+        }
+        _ => program.to_owned(),
+    }
+}
+
 /// Variables the engine's CLI (or the Go runtime under it) reads itself. The engine keeps Core's values for them and
 /// an agent's own goes to the container in argv, so it can't steer the engine. None of them should hold a secret.
 fn engine_reads(variable: &str) -> bool {
@@ -507,6 +582,22 @@ fn binary(sandbox: &Sandbox) -> io::Result<PathBuf> {
 mod tests {
     use super::*;
     use crate::config::HarnessConfig;
+
+    #[test]
+    fn an_npm_binary_mounts_its_package() {
+        let package = |path: &str| super::package(Path::new(path));
+        assert_eq!(
+            package("/usr/local/lib/node_modules/@openai/codex/bin/codex.js"),
+            Some("/usr/local/lib/node_modules/@openai/codex".into())
+        );
+        assert_eq!(
+            package("/usr/lib/node_modules/opencode-ai/bin/opencode"),
+            Some("/usr/lib/node_modules/opencode-ai".into())
+        );
+        assert_eq!(package("/usr/local/bin/claude"), None);
+        assert_eq!(package("/usr/lib/node_modules/@scope"), None);
+        assert!(system(Path::new("/usr/local/bin")) && !system(Path::new("/opt/codex/bin")));
+    }
 
     /// A temporary folder holding a fake engine that logs each call's arguments (one line, fields separated by
     /// \x1f) and answers from files: `inspect` pops a line (`missing` fails as Docker does), `<verb>.err` makes that
@@ -659,6 +750,8 @@ esac
             "cloudroom-s1",
             "--label",
             "cloudroom.session=s1",
+            "--label",
+            "cloudroom.settings=",
             "--memory",
             "2g",
             "--cpus",
@@ -690,7 +783,19 @@ esac
             "sleep",
             "infinity",
         ]));
-        assert_eq!(run_args(&sandbox(), policy, &config, "s1"), expected);
+        let args = run_args(&sandbox(), policy, &config, "s1");
+        // The settings label hashes the rest; any change to them changes it.
+        let label = args[8].clone();
+        expected[8] = label.clone();
+        assert_eq!(args, expected);
+        let mut rest = args.clone();
+        rest.drain(7..9);
+        assert_eq!(label, format!("cloudroom.settings={}", settings(&rest)));
+        let limited = Sandbox {
+            pids: Some(512),
+            ..sandbox()
+        };
+        assert_ne!(run_args(&limited, policy, &config, "s1")[8], label);
 
         let bare = Sandbox {
             memory: None,
@@ -700,7 +805,7 @@ esac
             ..sandbox()
         };
         let args = run_args(&bare, policy, &config, "s1");
-        assert_eq!(args[7..11], strings(&["--cpus", "2", "--network", "none"]));
+        assert_eq!(args[9..13], strings(&["--cpus", "2", "--network", "none"]));
         // The agent home is the repository's default: one mount, not two for the same destination.
         let config = Config {
             repository: dir.join("home"),
@@ -750,10 +855,15 @@ esac
             "--type",
             "container",
             "--format",
-            "{{.State.Status}} {{.State.Pid}}",
+            INSPECT,
             "cloudroom-s1",
         ]);
         let run = run_args(&sandbox(), config.storage.as_ref().unwrap(), &config, "s1");
+        let current = run[8].strip_prefix("cloudroom.settings=").unwrap();
+        let (exited, created) = (
+            format!("exited 0 {current}"),
+            format!("created 0 {current}"),
+        );
         let verb = |verb: &str| strings(&[verb, "cloudroom-s1"]);
         for (states, error, expected) in [
             (
@@ -762,14 +872,26 @@ esac
                 vec![inspect.clone(), run.clone(), inspect.clone()],
             ),
             (
-                vec!["exited 0", &running],
+                vec![&exited, &running],
                 None,
                 vec![inspect.clone(), verb("start"), inspect.clone()],
             ),
             (
-                vec!["created 0", &running],
+                vec![&created, &running],
                 None,
                 vec![inspect.clone(), verb("start"), inspect.clone()],
+            ),
+            // Stopped with older settings (an upgrade's image): made again rather than started.
+            (
+                vec!["exited 0 0123456789abcdef", "missing", &running],
+                None,
+                vec![
+                    inspect.clone(),
+                    strings(&["rm", "-f", "cloudroom-s1"]),
+                    inspect.clone(),
+                    run.clone(),
+                    inspect.clone(),
+                ],
             ),
             (
                 vec!["paused 77", &running],

@@ -63,7 +63,7 @@ An optional `sandbox` entry in `/etc/cloudroom/storage.json` runs each session's
 | --- | --- | --- |
 | `engine` | required | `docker` or `podman`, found on Core's `PATH`. Podman must be rootful. |
 | `image` | required | The image every container runs. `configure.py` builds `cloudroom-sandbox:<core version>`. |
-| `memory` | none | `--memory`: digits with an optional one-letter suffix `b`, `k`, `m` or `g` (lowercase), such as `2g`. |
+| `memory` | none | `--memory`: digits with an optional one-letter suffix `b`, `k`, `m` or `g`, either case, such as `2g`. |
 | `cpus` | none | `--cpus`: a number above 0, such as `2` or `1.5`. |
 | `pids` | none | `--pids-limit`: a whole number above 0. |
 | `network` | `bridge` | `--network`. Never `host`. |

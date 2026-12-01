@@ -24,5 +24,5 @@ With a `sandbox` entry in `storage.json`, Core runs each session's agent in its 
 - **Previews:** a container on the default bridge network has its own loopback, so Core dials the container's IP. A server must listen on `0.0.0.0`; one on `127.0.0.1` is refused with a clear error. Only tunnel mode works; SSH-mode previews refuse container servers.
 - **OpenClaw** is refused: its gateway runs every session's tools on the host.
 - **Terminals** of a session run in its container; terminals without a session stay on the host. Core's own probes and logins also stay on the host.
-- **Settings are fixed at creation.** A container keeps its image, limits and mounts until it is removed. Upgrades do not rebuild the image yet (`update.py` is not wired); run `configure.py --storage-only /etc/cloudroom --sandbox ENGINE` again.
+- **Settings are set at creation** and labelled with their hash. A stopped container whose settings changed is made again on its next start, losing what the agent installed outside its folders; a running one keeps its own until it stops. `update.py` builds each release's image before the swap and points `storage.json` at it.
 - **Unverified:** Chromium under Docker's default seccomp profile, and a run against a real engine.

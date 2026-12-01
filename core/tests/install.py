@@ -404,6 +404,45 @@ class UpgradePreviewTests(unittest.TestCase):
             self.assertEqual(command('account-id', None), (state,))
             self.assertEqual(command('account-id', {'tunnel': True}), (state,))
 
+    def test_upgrade_builds_the_new_sandbox_image_only_with_a_sandbox(self):
+        spec = importlib.util.spec_from_file_location('updater', Path(__file__).resolve().parents[1] / 'install/update.py')
+        update = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(update)
+        with tempfile.TemporaryDirectory() as temp:
+            temp = Path(temp)
+            stage, root = temp / 'stage', temp / 'lib'
+            (stage / 'install' / 'sandbox').mkdir(parents=True)
+            root.mkdir()
+            for name in update.SANDBOX_FILES:
+                (stage / 'install' / 'sandbox' / name).write_text(name)
+            policy = temp / 'storage.json'
+            base = {'agent_uid': 1001, 'agent_gid': 1002, 'cgroup_root': '/sys/fs/cgroup/x'}
+            policy.write_text(json.dumps(base))
+            calls = []
+            owner = (os.getuid(), os.getgid())
+            with patch.object(update, 'ROOT', root), patch.object(update, 'POLICY', policy), \
+                    patch.object(update, 'run', lambda *a, **_: calls.append(a)), \
+                    patch.object(update, 'write', lambda path, data, mode: path.write_bytes(data)), \
+                    patch.object(update.os, 'fchown', lambda *_: None):
+                manifest = {'version': '0.1.137'}
+                self.assertIsNone(update.sandbox_image(stage, manifest))
+                self.assertEqual(calls, [])
+                policy.write_text(json.dumps({**base, 'sandbox': {'engine': 'docker', 'image': 'cloudroom-sandbox:0.1.136', 'pids': 512}}))
+                policy.chmod(0o600)
+                new = update.sandbox_image(stage, manifest)
+                self.assertEqual(new['sandbox'], {'engine': 'docker', 'image': 'cloudroom-sandbox:0.1.137', 'pids': 512})
+                self.assertEqual(calls, [('runuser', '-u', 'cloudroom', '--', str(root / 'sandbox' / 'build.sh'), 'docker',
+                                          'cloudroom-sandbox:0.1.137', '1001', '1002')])
+                self.assertEqual((root / 'sandbox' / 'Dockerfile').read_text(), 'Dockerfile')
+                update.write_policy(new)
+                self.assertEqual(json.loads(policy.read_text()), new)
+                self.assertEqual(policy.stat().st_mode & 0o777, 0o600)
+                self.assertEqual((policy.stat().st_uid, policy.stat().st_gid), owner)
+                # Already this release's image: nothing to build.
+                calls.clear()
+                update.sandbox_image(stage, manifest)
+                self.assertEqual(calls, [])
+
     def test_verify_waits_while_the_core_loads_history(self):
         spec = importlib.util.spec_from_file_location('updater', Path(__file__).resolve().parents[1] / 'install/update.py')
         update = importlib.util.module_from_spec(spec)
