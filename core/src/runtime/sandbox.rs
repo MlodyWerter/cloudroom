@@ -482,6 +482,12 @@ thread_local! {
     static FAKE: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
 }
 
+/// Points this test thread's engine at `path`, for tests outside this module.
+#[cfg(test)]
+pub(crate) fn fake_engine(path: PathBuf) {
+    FAKE.with_borrow_mut(|fake| *fake = Some(path));
+}
+
 /// The engine's binary on Core's PATH.
 fn binary(sandbox: &Sandbox) -> io::Result<PathBuf> {
     #[cfg(test)]

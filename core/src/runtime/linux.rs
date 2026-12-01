@@ -1408,6 +1408,33 @@ bash -c 'printf %s "${ANTHROPIC_API_KEY-unset}"'"#;
     }
 
     #[test]
+    fn attach_runs_the_command_through_the_engine() {
+        super::super::sandbox::fake_engine("/usr/bin/docker".into());
+        let root = std::env::temp_dir().join(format!("sandbox-attach-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let policy = sandbox_policy(Some(fake_container(&root, vec![])), Some(&root));
+        let mut command = Command::new("/bin/true");
+        command.arg("--flag").env("SECRET", "sk-secret");
+        Workload::create(&policy)
+            .unwrap()
+            .attach(&mut command, &policy)
+            .unwrap();
+        let command = command.as_std();
+        assert_eq!(command.get_program(), "/usr/bin/docker");
+        let args: Vec<_> = command
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(args[..2], ["exec", "-i"]);
+        assert!(!args.contains(&"-t".to_owned()));
+        assert!(args.contains(&"cloudroom-s1".to_owned()));
+        assert!(args.contains(&WRAPPER.to_owned()));
+        assert!(args.ends_with(&["/bin/true".to_owned(), "--flag".to_owned()]));
+        assert!(!args.iter().any(|a| a.contains("sk-secret")), "{args:?}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn only_a_launch_with_a_scope_runs_in_the_container() {
         let root = std::env::temp_dir().join(format!("sandbox-groups-{}", std::process::id()));
         fs::create_dir_all(&root).unwrap();
