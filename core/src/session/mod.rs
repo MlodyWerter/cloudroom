@@ -14,6 +14,7 @@ pub(crate) mod prompt;
 pub(crate) mod relay;
 pub mod report;
 mod sleep;
+pub(crate) use sleep::Containers;
 pub mod snippets;
 mod state;
 pub mod team;
@@ -530,6 +531,8 @@ pub(crate) const PLAN_ONLY_REFUSED: &str = "extra credits are off for loops";
 pub(crate) const PLAN_ONLY_STOPPED: &str =
     "Stopped: this loop run would spend extra credits, and Stop at plan limit is on.";
 const JOURNAL_UNWRITABLE: &str = "session journal is not writable";
+/// A launch whose `sandbox::ensure` failed: the engine's own error follows.
+const CONTAINER_FAILED: &str = "The session's container could not start";
 type Result<T> = std::result::Result<T, Error>;
 
 struct Local {
@@ -808,10 +811,23 @@ impl Manager {
                 .find(|s| s.handle.as_ref().is_some_and(|h| h.pid() == *pid))
                 .map(|s| s.session_id.clone())
         });
+        if direct.is_some() {
+            return direct;
+        }
+        // In a session's container, the caller descends from the engine's shim, not the harness Core started.
+        let contained = pids
+            .first()
+            .and_then(|pid| self.previews.containers.of_process(*pid as i32));
+        if let Some(container) = contained {
+            return local
+                .sessions
+                .contains_key(&container.session)
+                .then_some(container.session);
+        }
         // OpenClaw runs every session's tools under its shared Gateway: the caller belongs to the OpenClaw
         // session running a turn, or, with several, to the one whose folder the caller works in.
-        if direct.is_some() || !runtime::openclaw_gateway_pid().is_some_and(|g| pids.contains(&g)) {
-            return direct;
+        if !runtime::openclaw_gateway_pid().is_some_and(|g| pids.contains(&g)) {
+            return None;
         }
         let busy: Vec<_> = local
             .sessions
@@ -886,7 +902,7 @@ impl Manager {
 
     /// The user archives or restores session `id` in an app (#237): a thread sharing another's sandbox, which has no
     /// website row, or a thread its agent archived while a child kept the sandbox, restored before the website heard.
-    pub fn set_archived(&self, id: &str, archived: bool) -> Result<()> {
+    pub fn set_archived(self: &Arc<Self>, id: &str, archived: bool) -> Result<()> {
         if !self.local.lock().unwrap().sessions.contains_key(id) {
             return Err(Error::NotFound);
         }
@@ -896,7 +912,12 @@ impl Manager {
         } else {
             ("unarchive", json!({"user":true}))
         };
-        Ok(self.note(id, kind, data)?)
+        self.note(id, kind, data)?;
+        // A sleeping session's container goes now; a running one's once its agent stops.
+        if archived {
+            self.settle_container(id);
+        }
+        Ok(())
     }
 
     /// Names this Core's start for the website: every wake starts Core with a new token (#237, web `coreThread`).
@@ -2031,6 +2052,8 @@ impl Manager {
             failure_reason = "The harness could not prepare its shared service";
             let kind = self.local.lock().unwrap().sessions[&id].harness;
             runtime::prepare(&self.config, kind, &self.storage).await?;
+            failure_reason = CONTAINER_FAILED;
+            let container = self.ensure_container(&id).await?;
             failure_reason = "Harness initialization failed; inspect native history and protected local harness diagnostics for this session";
             let fork;
             let (handle, events) = {
@@ -2048,6 +2071,7 @@ impl Manager {
                 if let Some(provider) = &session.provider { profile.provider = Some(provider.clone()); }
                 failure_reason = "Harness initialization failed; inspect native history and protected local harness diagnostics for this session";
                 config.repository = session.workspace.as_ref().ok_or_else(|| io::Error::other("session workspace missing"))?.path.canonicalize()?;
+                if let Some(policy) = config.storage.as_mut() { policy.scope = container; }
                 let (kind, reasoning) = (session.harness, session.reasoning.clone());
                 let command_guard_enabled = session.command_guard_enabled();
                 let strip_ai_co_authors = session.strip_ai_co_authors();
@@ -2123,6 +2147,8 @@ impl Manager {
             if let Some(handle) = local.sessions[&id].handle.as_ref() {
                 handle.request_shutdown();
             }
+            drop(local);
+            self.settle_container(&id);
         }
     }
 
@@ -2682,11 +2708,10 @@ impl Manager {
                 let (manager, id) = (self.clone(), id.to_owned());
                 tokio::spawn(async move { manager.launch(id, start).await });
             }
-            Next::Close(handle) => {
-                if let Some(handle) = handle {
-                    handle.request_shutdown();
-                }
-            }
+            Next::Close(handle) => match handle {
+                Some(handle) => handle.request_shutdown(),
+                None => self.settle_container(id),
+            },
             Next::Clear(old, request) => {
                 let (manager, id) = (self.clone(), id.to_owned());
                 tokio::spawn(async move {
@@ -2695,9 +2720,13 @@ impl Manager {
                     if let Err(error) = old.clear().await {
                         eprintln!("Agent tools outlived a second cleanup; closing anyway: {error}");
                     }
-                    let mut local = manager.local.lock().unwrap();
-                    let _ = local.append(&id, "state", json!({"state":SessionState::Closed}), None);
-                    let _ = local.finish_receipt(&id, &request, "completed");
+                    {
+                        let mut local = manager.local.lock().unwrap();
+                        let _ =
+                            local.append(&id, "state", json!({"state":SessionState::Closed}), None);
+                        let _ = local.finish_receipt(&id, &request, "completed");
+                    }
+                    manager.settle_container(&id);
                 });
             }
             Next::Deliver(handle, request) => self.clone().deliver(id.to_owned(), request, handle),
@@ -3314,6 +3343,7 @@ impl Manager {
     /// Native handshakes then run in the background, keeping reconnects responsive.
     pub async fn restore_all(self: &Arc<Self>) -> io::Result<()> {
         runtime::reconcile(&self.config).await?;
+        self.clear_containers().await;
         let mut local = self.local.lock().unwrap();
         let now = now_ms();
         let ids: Vec<_> = local
@@ -3372,6 +3402,7 @@ impl Manager {
         let Ok(_startup) = self.startups.acquire().await else {
             return;
         };
+        let mut container_failed = false;
         let result = async {
             loop {
                 {
@@ -3396,6 +3427,9 @@ impl Manager {
             }
             let kind = self.local.lock().unwrap().sessions[&id].harness;
             runtime::prepare(&self.config, kind, &self.storage).await?;
+            container_failed = true;
+            let container = self.ensure_container(&id).await?;
+            container_failed = false;
             let previous = self.local.lock().unwrap().sessions[&id].harness_pid;
             if self.config.storage.is_none()
                 && let Some(pid) = previous
@@ -3475,6 +3509,9 @@ impl Manager {
                     .ok_or_else(|| io::Error::other("session workspace missing"))?
                     .path
                     .canonicalize()?;
+                if let Some(policy) = config.storage.as_mut() {
+                    policy.scope = container;
+                }
                 let (handle, events) = runtime::Handle::spawn_guarded(
                     &config,
                     kind,
@@ -3550,7 +3587,9 @@ impl Manager {
             let mut local = self.local.lock().unwrap();
             if local.sessions[&id].close_request.is_none() {
                 let check = self.recovery_check(&local.sessions[&id]);
-                let (code, reason) = if error.kind() == io::ErrorKind::TimedOut {
+                let (code, reason) = if container_failed {
+                    ("resume_failed", CONTAINER_FAILED)
+                } else if error.kind() == io::ErrorKind::TimedOut {
                     (
                         "startup_timeout",
                         "Harness startup timed out; saved history and queued prompts are preserved. Retry resume when load settles.",
@@ -3571,7 +3610,11 @@ impl Manager {
                         "Native resume failed; inspect native history and protected local harness diagnostics for this session, then retry explicitly after correcting the cause.",
                     )
                 };
-                let lost = format!("{reason} Cause: {error}");
+                let lost = if container_failed {
+                    format!("{reason}: {error}")
+                } else {
+                    format!("{reason} Cause: {error}")
+                };
                 let _ = local.append(
                     &id,
                     "state",
@@ -3594,6 +3637,8 @@ impl Manager {
             if let Some(handle) = local.sessions[&id].handle.as_ref() {
                 handle.request_shutdown();
             }
+            drop(local);
+            self.settle_container(&id);
         }
     }
 
@@ -4026,6 +4071,7 @@ impl Manager {
                 if recover {
                     self.schedule_resume(&mut local, id, true)?;
                 }
+                self.settle_container(id);
             }
         }
         Ok(())
