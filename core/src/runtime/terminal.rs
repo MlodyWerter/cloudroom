@@ -567,10 +567,11 @@ async fn attach(
             // With a sandbox, a session's terminal runs in that session's container, beside its agent.
             let mut config = manager.config.clone();
             if let (Some(policy), Some(session)) = (config.storage.as_mut(), &input.session)
-                && let Some(sandbox) = &policy.sandbox
+                && policy.sandbox.is_some()
             {
-                match super::sandbox::ensure(sandbox, &manager.config, session).await {
-                    Ok(container) => policy.scope = Some(container),
+                // Through the manager: the session's own folder, and ordered against its sleep's stop.
+                match manager.ensure_container(session).await {
+                    Ok(container) => policy.scope = container,
                     Err(error) => {
                         return refuse(
                             StatusCode::SERVICE_UNAVAILABLE,

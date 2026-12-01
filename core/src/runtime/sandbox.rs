@@ -20,8 +20,9 @@ use tokio::process::Command;
 
 /// Every container Core starts carries this label, set to its session ID. `clear` finds them by it.
 pub const LABEL: &str = "cloudroom.session";
-/// Agent helpers and Core's sockets (runtime/linux.rs).
-const AGENT_DIR: &str = "/run/cloudroom/agent";
+/// Agent helpers (runtime/linux.rs) and Core's sockets (`mac.sock`, `preview.sock`) beside them. The folder, not the
+/// files, so sockets Core recreates show up.
+const AGENT_DIR: &str = "/run/cloudroom";
 /// Core's binary, which is also `room-cli`. Only the file: the image keeps its own Cua Driver beside it.
 const CORE: &str = "/usr/local/lib/cloudroom/cloudroom";
 
@@ -88,12 +89,28 @@ pub fn run_args(sandbox: &Sandbox, policy: &Policy, config: &Config, session: &s
     mount(CORE.into(), true);
     mount(policy.cache_dir.clone(), false);
     for profile in config.harnesses.values() {
+        // A harness home outside the agent home (CODEX_HOME and the like) holds its login.
+        mount(profile.home.clone(), false);
         // A relative binary is found on the container's PATH; canonicalizing it would resolve against Core's cwd.
         if profile.binary.is_absolute()
             && let Ok(binary) = fs::canonicalize(&profile.binary)
             && let Some(folder) = binary.parent()
         {
-            mount(folder.to_owned(), true);
+            // A system folder would hide the image's own (its Node in /usr/local/bin, its Cua Driver beside Core):
+            // there only the binary goes in, at the path Core runs. The engine follows a symlinked source.
+            if [
+                Path::new("/usr"),
+                Path::new("/bin"),
+                Path::new("/sbin"),
+                Path::new("/lib"),
+            ]
+            .iter()
+            .any(|system| folder.starts_with(system))
+            {
+                mount(profile.binary.clone(), true);
+            } else {
+                mount(folder.to_owned(), true);
+            }
         }
     }
     for (path, read_only) in mounts {
