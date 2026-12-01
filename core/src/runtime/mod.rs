@@ -36,6 +36,7 @@ pub(crate) mod opencode;
 mod pi;
 pub(crate) mod pi_auth;
 mod process;
+pub mod sandbox;
 pub mod terminal;
 
 pub(crate) const SHUTDOWN_GRACE: Duration = Duration::from_secs(4);
