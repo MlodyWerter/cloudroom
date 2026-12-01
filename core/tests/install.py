@@ -36,7 +36,7 @@ class InstallerTests(unittest.TestCase):
         for target, value in [
             ('os.geteuid', lambda: 0), ('os.chown', lambda *args: None), ('os.fchown', lambda *args: None),
             ('os.getgrouplist', lambda name, gid: [gid]),
-            ('pwd.getpwnam', lambda name: SimpleNamespace(pw_uid=1001 if name == 'cloudroom-agent' else 1000,
+            ('pwd.getpwnam', lambda name: SimpleNamespace(pw_name=name, pw_uid=1001 if name == 'cloudroom-agent' else 1000,
                                                         pw_gid=1001 if name == 'cloudroom-agent' else 1000,
                                                         pw_dir=str(self.root / name))),
             ('subprocess.run', lambda args, **kwargs: self.calls.append(args)),
@@ -155,6 +155,125 @@ class InstallerTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'symlinks'):
             installer.setup_storage(self.directory, service, agent)
         self.assertEqual(outside.read_text(), 'keep')
+
+    def sandbox(self, docker_members=(), info='{}'):
+        """A fake `docker` on PATH, a docker group, and engine commands that succeed and are recorded."""
+        bin = self.root / 'bin'; bin.mkdir(exist_ok=True)
+        for engine in ('docker', 'podman'):
+            (bin / engine).write_text('#!/bin/sh\nexit 1\n'); (bin / engine).chmod(0o755)
+        os.environ['PATH'] = str(bin)
+        def run(args, **kwargs):
+            self.calls.append(args)
+            return subprocess.CompletedProcess(args, 0, info, '')
+        for target, value in [('grp.getgrnam', lambda name: SimpleNamespace(gr_mem=list(docker_members))),
+                              ('subprocess.run', run)]:
+            p = patch(target, value); p.start(); self.addCleanup(p.stop)
+
+    def test_policy_without_sandbox_is_unchanged(self):
+        service, agent = installer.accounts()
+        installer.setup_storage(self.directory, service, agent)
+        # Byte for byte what every earlier release wrote.
+        self.assertEqual((self.directory / 'storage.json').read_text(), json.dumps({
+            'agent_uid': 1001, 'agent_gid': 1001, 'cache_dir': str(self.root / 'cache'),
+            'cgroup_root': '/sys/fs/cgroup/system.slice/cloudroom.service/agents'}))
+        self.assertEqual(self.calls, [])
+
+    def test_sandbox_entry_is_written_after_the_image_builds_and_kept_on_reruns(self):
+        self.sandbox()
+        service, agent = installer.accounts()
+        policy = self.directory / 'storage.json'
+        installer.setup_storage(self.directory, service, agent)
+        before = json.loads(policy.read_text())
+        options = installer.sandbox_options(['--sandbox', 'docker', '--sandbox-memory', '2g', '--sandbox-cpus', '2',
+                                             '--sandbox-pids', '1024'])
+        installer.setup_storage(self.directory, service, agent, options)
+        build = [str(installer.SANDBOX_ROOT / 'build.sh'), 'docker', 'cloudroom-sandbox:test', '1001', '1001']
+        self.assertEqual(self.calls, [['usermod', '--append', '--groups', 'docker', 'cloudroom'],
+                                      ['runuser', '-u', 'cloudroom', '--', 'docker', 'info', '--format', '{{json .}}'],
+                                      ['runuser', '-u', 'cloudroom', '--', *build]])
+        entry = {'engine': 'docker', 'image': 'cloudroom-sandbox:test', 'memory': '2g', 'cpus': 2, 'pids': 1024,
+                 'network': 'bridge'}
+        self.assertEqual(json.loads(policy.read_text()), {**before, 'sandbox': entry})
+        self.assertEqual(policy.stat().st_mode & 0o777, 0o600)
+        saved = policy.read_bytes()
+        installer.setup_storage(self.directory, service, agent)
+        self.assertEqual(policy.read_bytes(), saved)
+        installer.setup_storage(self.directory, service, agent, options)
+        self.assertEqual(policy.read_bytes(), saved)
+        # Without limits there are none; a new install writes the whole policy at once.
+        fresh = self.root / 'fresh'
+        installer.setup_storage(fresh, service, agent, installer.sandbox_options(['--sandbox', 'docker']))
+        self.assertEqual(json.loads((fresh / 'storage.json').read_text()), {**before, 'sandbox': {
+            'engine': 'docker', 'image': 'cloudroom-sandbox:test', 'network': 'bridge'}})
+
+    def test_sandbox_is_refused_without_cgroups_or_a_usable_engine(self):
+        self.sandbox(docker_members=['cloudroom'])
+        service, agent = installer.accounts()
+        policy = self.directory / 'storage.json'
+        self.directory.mkdir()
+        policy.write_text(json.dumps({'agent_uid': 1001, 'agent_gid': 1001, 'cache_dir': '/cache', 'cgroup_root': None,
+                                      'agent_sudo': True}))
+        before = policy.read_bytes()
+        with self.assertRaisesRegex(installer.SandboxError, 'cgroup_root null'):
+            installer.setup_storage(self.directory, service, agent, {'engine': 'docker'})
+        self.assertEqual(policy.read_bytes(), before)
+        self.assertEqual(self.calls, [])
+        policy.unlink()
+        with self.assertRaisesRegex(installer.SandboxError, 'rootless'):
+            installer.setup_storage(self.directory, service, agent, {'engine': 'podman'})
+        (self.root / 'bin/docker').unlink()
+        with self.assertRaisesRegex(installer.SandboxError, 'docker is not installed'):
+            installer.setup_storage(self.directory, service, agent, {'engine': 'docker'})
+        self.assertFalse(policy.exists())
+        self.assertNotIn('build.sh', str(self.calls))
+
+    def test_sandbox_options_match_the_core_policy(self):
+        self.assertIsNone(installer.sandbox_options([]))
+        self.assertEqual(installer.sandbox_options(['--sandbox', 'podman', '--sandbox-cpus', '1.5']),
+                         {'engine': 'podman', 'cpus': 1.5})
+        for arguments in (['--sandbox'], ['--sandbox', 'lxc'], ['--sandbox-memory', '2g'],
+                          ['--sandbox', 'docker', '--sandbox-memory', '2 g'], ['--sandbox', 'docker', '--sandbox-memory', '2gb'],
+                          ['--sandbox', 'docker', '--sandbox-cpus', '0'], ['--sandbox', 'docker', '--sandbox-cpus', 'nan'],
+                          ['--sandbox', 'docker', '--sandbox-cpus', 'x'], ['--sandbox', 'docker', '--sandbox-pids', '-1'],
+                          ['--sandbox', 'docker', '--sandbox', 'podman'], ['--sandbox', 'docker', '--network', 'host']):
+            with self.subTest(arguments=arguments), self.assertRaises(installer.SandboxError):
+                installer.sandbox_options(arguments)
+
+
+class SandboxImageTests(unittest.TestCase):
+    """build.sh with a fake engine on PATH; building the image itself needs a working Docker or Podman."""
+    def build(self, *arguments, engine=True, usable=True):
+        with tempfile.TemporaryDirectory(prefix='cloudroom-sandbox-') as temporary:
+            bin, log = Path(temporary), Path(temporary) / 'log'
+            for tool in ('id', 'dirname'):
+                (bin / tool).symlink_to(subprocess.run(['sh', '-c', f'command -v {tool}'], capture_output=True,
+                                                       text=True, check=True).stdout.strip())
+            if engine:
+                (bin / 'docker').write_text(f'#!/bin/sh\n[ "$1" != info ] || exit {0 if usable else 1}\n'
+                                            f'echo "$@" > {log}\n')
+                (bin / 'docker').chmod(0o755)
+            result = subprocess.run([str(Path(__file__).resolve().parents[1] / 'install/sandbox/build.sh'), *arguments],
+                                    capture_output=True, text=True, env={'PATH': str(bin)})
+            return result, log.read_text().split() if log.exists() else None
+
+    def test_build_passes_the_agent_ids_and_fails_clearly(self):
+        result, args = self.build('docker', 'cloudroom-sandbox:1.2.3', '1001', '1002')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(args, ['build', '--pull', '--tag', 'cloudroom-sandbox:1.2.3', '--build-arg', 'AGENT_UID=1001',
+                                '--build-arg', 'AGENT_GID=1002', str(Path(__file__).resolve().parents[1] / 'install/sandbox')])
+        for arguments, options, message in [
+            (('docker', 'cloudroom-sandbox:1.2.3', '1001', '1002'), {'engine': False}, 'docker is not installed'),
+            (('docker', 'cloudroom-sandbox:1.2.3', '1001', '1002'), {'usable': False}, 'cannot use it'),
+            (('lxc', 'cloudroom-sandbox:1.2.3', '1001', '1002'), {}, 'docker or podman'),
+            (('docker', '--rm', '1001', '1002'), {}, 'not an image tag'),
+            (('docker', 'cloudroom-sandbox:1.2.3', '0', '1002'), {}, 'not root'),
+            (('docker', 'cloudroom-sandbox:1.2.3', '1001'), {}, 'usage'),
+        ]:
+            with self.subTest(arguments=arguments, options=options):
+                result, args = self.build(*arguments, **options)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(message, result.stderr)
+                self.assertIsNone(args)
 
 
 class AgentHomeTests(unittest.TestCase):
