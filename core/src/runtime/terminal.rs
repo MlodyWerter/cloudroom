@@ -216,9 +216,11 @@ impl Terminal {
                 if unsafe { geteuid() } == 0 {
                     std::os::unix::fs::fchown(&slave, Some(policy.agent_uid), None)?;
                 }
-                let group = linux::Workload::create(policy)?;
-                group.attach(&mut process, policy)?;
                 process.env("npm_config_cache", policy.cache_dir.join("npm"));
+                let group = linux::Workload::create(policy)?;
+                // In a session's container this becomes the engine's client, which the stdio and session below
+                // then give the terminal, as they would the shell.
+                group.attach_terminal(&mut process, policy)?;
                 Some(group)
             }
             None => None,
@@ -562,8 +564,23 @@ async fn attach(
             }
             .filter(|path| path.is_dir())
             .unwrap_or_else(|| manager.config.repository.clone());
+            // With a sandbox, a session's terminal runs in that session's container, beside its agent.
+            let mut config = manager.config.clone();
+            if let (Some(policy), Some(session)) = (config.storage.as_mut(), &input.session)
+                && let Some(sandbox) = &policy.sandbox
+            {
+                match super::sandbox::ensure(sandbox, &manager.config, session).await {
+                    Ok(container) => policy.scope = Some(container),
+                    Err(error) => {
+                        return refuse(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            format!("The session's container could not start: {error}"),
+                        );
+                    }
+                }
+            }
             match manager.terminals.open(
-                &manager.config,
+                &config,
                 &id,
                 cwd,
                 input.cols,
