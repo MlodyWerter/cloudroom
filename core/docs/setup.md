@@ -271,7 +271,7 @@ Terminals opened in a session run in that session's container. Terminals without
 - **OpenClaw** refuses to start, because its gateway runs on the host.
 - **Chromium** under Docker's default seccomp profile has not been tested here. If computer use cannot start the browser, that is the first thing to check.
 - **Upgrades** (`update.py upgrade`) install the new image files and build `cloudroom-sandbox:<new version>` as `cloudroom` before Core stops, then point `storage.json` at it after the swap (and back on a rollback). A failed build is reported in the upgrade's notes and keeps the old image. This needs the release folder to include `install/sandbox/`.
-- The code was tested against a fake engine. No real Docker or Podman run has been done yet, so treat your first run as a test.
+- Tested on Docker 29 with the image above (`tests/sandbox_e2e.rs` and an ignored `Workload` test, run with `--ignored`). Podman has not been run.
 
 ### Podman
 

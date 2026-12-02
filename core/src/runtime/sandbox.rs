@@ -499,8 +499,9 @@ fn base(sandbox: &Sandbox) -> io::Result<Command> {
     Ok(command)
 }
 
-/// A link in a system folder to a file elsewhere in one (an npm package's bin) isn't mounted: `run_args` mounts the
-/// target, so run that.
+/// A link in a system folder into an npm package (`/usr/local/bin/codex`) isn't mounted: `run_args` mounts the
+/// package, so run its script. Only that case: any other program (`/bin/sh`, a link to `/usr/bin/dash`) is the
+/// image's own and keeps its path, which process tracking matches (linux.rs `wrapped`).
 fn program(program: &std::ffi::OsStr) -> std::ffi::OsString {
     let path = Path::new(program);
     match fs::canonicalize(path) {
@@ -508,7 +509,8 @@ fn program(program: &std::ffi::OsStr) -> std::ffi::OsString {
             if path.is_absolute()
                 && path.is_symlink()
                 && path.parent().is_some_and(system)
-                && system(&target) =>
+                && system(&target)
+                && package(&target).is_some() =>
         {
             target.into_os_string()
         }

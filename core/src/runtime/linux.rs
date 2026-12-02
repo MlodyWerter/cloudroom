@@ -1385,7 +1385,7 @@ bash -c 'printf %s "${ANTHROPIC_API_KEY-unset}"'"#;
         let _ = fs::remove_file(file);
     }
 
-    // Container workloads (sandbox). `sandbox.rs`'s bodies are Agent A's, so none of these call the engine.
+    // Container workloads (sandbox). None of these call a real engine; tests/sandbox_e2e.rs and the ignored test below do.
 
     fn sandbox_policy(scope: Option<Container>, cgroup_root: Option<&Path>) -> Policy {
         let uid = uid(std::process::id() as i32).unwrap();
@@ -1427,11 +1427,89 @@ bash -c 'printf %s "${ANTHROPIC_API_KEY-unset}"'"#;
             .collect();
         assert_eq!(args[..2], ["exec", "-i"]);
         assert!(!args.contains(&"-t".to_owned()));
-        assert!(args.contains(&"cloudroom-s1".to_owned()));
-        assert!(args.contains(&WRAPPER.to_owned()));
+        // The container runs the wrapper as `/bin/sh` exactly, the path `wrapped` matches: never a host link's target
+        // (on Debian and Ubuntu /bin/sh links to /usr/bin/dash).
+        let at = args.iter().position(|a| a == "cloudroom-s1").unwrap();
+        assert_eq!(args[at + 1..at + 4], ["/bin/sh", "-c", WRAPPER]);
         assert!(args.ends_with(&["/bin/true".to_owned(), "--flag".to_owned()]));
         assert!(!args.iter().any(|a| a.contains("sk-secret")), "{args:?}");
         let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Through `Workload` against a real engine: the exec's root is found (`wrapped`), its process counts, and `stop`
+    /// really ends it inside the container. Needs Docker and the cloudroom-sandbox image, like tests/sandbox_e2e.rs:
+    ///   cargo test --lib -- --ignored a_real_container_workload
+    #[tokio::test]
+    #[ignore]
+    async fn a_real_container_workload_counts_and_stops_its_agent() {
+        use crate::{runtime::sandbox, workspace::storage::Sandbox};
+        let root =
+            std::env::temp_dir().join(format!("cloudroom-workload-e2e-{}", std::process::id()));
+        for name in ["repo", "home", "cache", "state"] {
+            fs::create_dir_all(root.join(name)).unwrap();
+        }
+        let engine = Sandbox {
+            engine: std::env::var("CLOUDROOM_TEST_SANDBOX_ENGINE")
+                .unwrap_or_else(|_| "docker".into()),
+            image: std::env::var("CLOUDROOM_TEST_SANDBOX_IMAGE")
+                .unwrap_or_else(|_| format!("cloudroom-sandbox:{}", env!("CARGO_PKG_VERSION"))),
+            memory: None,
+            cpus: None,
+            pids: None,
+            network: "bridge".into(),
+        };
+        let mut policy: Policy = serde_json::from_value(serde_json::json!({"agent_uid": 61234,
+            "agent_gid": 61234, "cache_dir": root.join("cache"), "cgroup_root": null, "agent_sudo": true}))
+        .unwrap();
+        policy.sandbox = Some(engine.clone());
+        let config = crate::config::Config {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            token: "x".repeat(32),
+            state_dir: root.join("state"),
+            repository: root.join("repo"),
+            api_url: None,
+            store: "workload-e2e".into(),
+            instance: None,
+            account_home: root.join("home"),
+            default_harness: crate::runtime::Kind::Codex,
+            harnesses: Default::default(),
+            storage: Some(policy.clone()),
+            rpc_timeout: Duration::from_secs(30),
+            diagnostic_upload: Duration::from_secs(300),
+            previous_exit_wait: Duration::from_secs(1),
+        };
+        let session = "cloudroom-workload-e2e";
+        let result: io::Result<()> = async {
+            let container = sandbox::ensure(&engine, &config, session).await?;
+            policy.scope = Some(container.clone());
+            let workload = Workload::create(&policy)?;
+            let mut command = Command::new("sleep");
+            command.arg("300").current_dir(root.join("repo"));
+            workload.attach(&mut command, &policy)?;
+            let mut client = command.spawn()?;
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while workload.process_count().unwrap_or(0) == 0 {
+                if std::time::Instant::now() > deadline {
+                    return Err(io::Error::other(
+                        "the agent's process was never found in its container",
+                    ));
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            workload.stop().await?;
+            let left = sandbox::pids(&container)?;
+            let _ = client.kill().await;
+            if !left.is_empty() {
+                return Err(io::Error::other(format!(
+                    "stop left processes in the container: {left:?}"
+                )));
+            }
+            Ok(())
+        }
+        .await;
+        let _ = sandbox::remove(&engine, session).await;
+        let _ = fs::remove_dir_all(&root);
+        result.unwrap();
     }
 
     #[test]
