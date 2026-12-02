@@ -21,8 +21,7 @@ use cloudroom::{
 };
 use std::{
     collections::BTreeMap,
-    fs,
-    io,
+    fs, io,
     path::{Path, PathBuf},
     process::Command as StdCommand,
     time::{SystemTime, UNIX_EPOCH},
@@ -47,7 +46,10 @@ fn root(test: &str) -> PathBuf {
     let root = std::env::temp_dir().join(format!(
         "cloudroom-sandbox-e2e-{test}-{}-{}",
         std::process::id(),
-        SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos(),
     ));
     for name in ["repo", "home", "cache", "state"] {
         fs::create_dir_all(root.join(name)).unwrap();
@@ -119,7 +121,9 @@ async fn shell(
 }
 
 fn docker(sandbox: &Sandbox, args: &[&str]) -> io::Result<(bool, String)> {
-    let output = StdCommand::new(sandbox.engine.as_str()).args(args).output()?;
+    let output = StdCommand::new(sandbox.engine.as_str())
+        .args(args)
+        .output()?;
     Ok((
         output.status.success(),
         format!(
@@ -157,7 +161,9 @@ async fn two_sessions_get_two_containers_with_isolated_tmp_and_project_files() {
         let container_a = sandbox::ensure(&sandbox, &config_a, session_a).await?;
         let container_b = sandbox::ensure(&sandbox, &config_b, session_b).await?;
         if container_a.name == container_b.name || container_a.cgroup == container_b.cgroup {
-            return Err(io::Error::other("two sessions did not get distinct containers"));
+            return Err(io::Error::other(
+                "two sessions did not get distinct containers",
+            ));
         }
 
         // Each container's hostname defaults to its own (short) container ID: a cheap, independent proof that
@@ -171,7 +177,14 @@ async fn two_sessions_get_two_containers_with_isolated_tmp_and_project_files() {
         }
 
         // /tmp is each container's own writable layer, never the host's and never shared with another session.
-        shell(&sandbox, &config_a, &container_a, "/", "echo from-a > /tmp/marker").await?;
+        shell(
+            &sandbox,
+            &config_a,
+            &container_a,
+            "/",
+            "echo from-a > /tmp/marker",
+        )
+        .await?;
         let (code, out) = shell(&sandbox, &config_b, &container_b, "/", "cat /tmp/marker").await?;
         if code == 0 || !out.contains("No such file") {
             return Err(io::Error::other(format!(
@@ -223,11 +236,24 @@ async fn sleep_stops_the_container_and_wake_resumes_the_same_one() {
         let r = root("sleep");
         let config = config(&r, policy(&r, sandbox.clone()));
         let container = sandbox::ensure(&sandbox, &config, session).await?;
-        shell(&sandbox, &config, &container, "/", "echo kept > /tmp/marker").await?;
-        let (_, id_before) = docker(&sandbox, &["inspect", "--format", "{{.Id}}", &container.name])?;
+        shell(
+            &sandbox,
+            &config,
+            &container,
+            "/",
+            "echo kept > /tmp/marker",
+        )
+        .await?;
+        let (_, id_before) = docker(
+            &sandbox,
+            &["inspect", "--format", "{{.Id}}", &container.name],
+        )?;
 
         sandbox::stop(&sandbox, session).await?;
-        let (_, running) = docker(&sandbox, &["inspect", "--format", "{{.State.Running}}", &container.name])?;
+        let (_, running) = docker(
+            &sandbox,
+            &["inspect", "--format", "{{.State.Running}}", &container.name],
+        )?;
         if running != "false" {
             return Err(io::Error::other("sleep did not stop the container"));
         }
@@ -235,9 +261,14 @@ async fn sleep_stops_the_container_and_wake_resumes_the_same_one() {
         // The next prompt: `ensure` again finds the same (stopped) container and starts it, rather than making a
         // new one, and the session's conversation (here, a file in its /tmp) is the one it left behind.
         let resumed = sandbox::ensure(&sandbox, &config, session).await?;
-        let (_, id_after) = docker(&sandbox, &["inspect", "--format", "{{.Id}}", &container.name])?;
+        let (_, id_after) = docker(
+            &sandbox,
+            &["inspect", "--format", "{{.Id}}", &container.name],
+        )?;
         if id_before != id_after || resumed.name != container.name {
-            return Err(io::Error::other("wake made a new container instead of resuming the old one"));
+            return Err(io::Error::other(
+                "wake made a new container instead of resuming the old one",
+            ));
         }
         let (code, out) = shell(&sandbox, &config, &resumed, "/", "cat /tmp/marker").await?;
         if code != 0 || out != "kept" {
@@ -275,13 +306,25 @@ async fn restart_cleanup_stops_and_removes_what_is_no_longer_a_live_session() {
         sandbox::clear(&sandbox, &[keep.to_owned()]).await?;
 
         if container_exists(&sandbox, &container_orphan.name) {
-            return Err(io::Error::other("the orphaned container was not removed on restart"));
+            return Err(io::Error::other(
+                "the orphaned container was not removed on restart",
+            ));
         }
         // The live session's container is stopped (every container is, at a restart) but kept, not removed.
         if !container_exists(&sandbox, &container_keep.name) {
-            return Err(io::Error::other("restart cleanup removed a still-live session's container"));
+            return Err(io::Error::other(
+                "restart cleanup removed a still-live session's container",
+            ));
         }
-        let (_, running) = docker(&sandbox, &["inspect", "--format", "{{.State.Running}}", &container_keep.name])?;
+        let (_, running) = docker(
+            &sandbox,
+            &[
+                "inspect",
+                "--format",
+                "{{.State.Running}}",
+                &container_keep.name,
+            ],
+        )?;
         if running != "false" {
             return Err(io::Error::other("restart cleanup left a container running"));
         }
@@ -296,7 +339,10 @@ async fn restart_cleanup_stops_and_removes_what_is_no_longer_a_live_session() {
 #[ignore]
 async fn two_sessions_run_their_own_virtual_screen_at_once() {
     let sandbox = sandbox_under_test();
-    let (session_a, session_b) = ("cloudroom-sandbox-e2e-screen-a", "cloudroom-sandbox-e2e-screen-b");
+    let (session_a, session_b) = (
+        "cloudroom-sandbox-e2e-screen-a",
+        "cloudroom-sandbox-e2e-screen-b",
+    );
     let result: io::Result<()> = async {
         let root_a = root("screen-a");
         let root_b = root("screen-b");
@@ -311,10 +357,14 @@ async fn two_sessions_run_their_own_virtual_screen_at_once() {
         let (code_a, out_a) = shell(&sandbox, &config_a, &container_a, "/", start).await?;
         let (code_b, out_b) = shell(&sandbox, &config_b, &container_b, "/", start).await?;
         if code_a != 0 || out_a != "started" {
-            return Err(io::Error::other(format!("session A's screen did not start: {out_a:?}")));
+            return Err(io::Error::other(format!(
+                "session A's screen did not start: {out_a:?}"
+            )));
         }
         if code_b != 0 || out_b != "started" {
-            return Err(io::Error::other(format!("session B's screen did not start: {out_b:?}")));
+            return Err(io::Error::other(format!(
+                "session B's screen did not start: {out_b:?}"
+            )));
         }
 
         // Each container's own :99, not shared: both are up, concurrently, each in its own /tmp.
