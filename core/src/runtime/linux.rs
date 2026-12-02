@@ -1458,8 +1458,10 @@ bash -c 'printf %s "${ANTHROPIC_API_KEY-unset}"'"#;
             pids: None,
             network: "bridge".into(),
         };
-        let mut policy: Policy = serde_json::from_value(serde_json::json!({"agent_uid": 61234,
-            "agent_gid": 61234, "cache_dir": root.join("cache"), "cgroup_root": null, "agent_sudo": true}))
+        // The test's own account: the service signals container processes with CAP_KILL, a test only its own.
+        let own = uid(std::process::id() as i32).unwrap();
+        let mut policy: Policy = serde_json::from_value(serde_json::json!({"agent_uid": own,
+            "agent_gid": own, "cache_dir": root.join("cache"), "cgroup_root": null, "agent_sudo": true}))
         .unwrap();
         policy.sandbox = Some(engine.clone());
         let config = crate::config::Config {
