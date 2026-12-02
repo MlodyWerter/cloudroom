@@ -223,6 +223,7 @@ def prune_images(engine, keep):
     listed = run('runuser', '-u', 'cloudroom', '--', engine, 'image', 'ls', 'cloudroom-sandbox',
                  '--format', '{{.Repository}}:{{.Tag}}', cwd='/')
     for tag in listed.split():
+        tag = tag.removeprefix('localhost/')  # Podman's name for a locally built image.
         if tag.startswith('cloudroom-sandbox:') and tag not in keep:
             subprocess.run(['runuser', '-u', 'cloudroom', '--', engine, 'image', 'rm', tag], cwd='/',
                            capture_output=True, timeout=300)
@@ -471,6 +472,7 @@ def upgrade(stage, manifest):
                         write(ROOT / name, (backup / name).read_bytes(), 0o755 if name == 'cloudroom' else 0o644)
                 if sandbox:
                     write_policy(json.loads((backup / POLICY.name).read_text()))
+                if kept:  # sandbox_image wrote this release's recipe, built or not.
                     for name in SANDBOX_FILES:  # A later configure.py --sandbox builds the old release's recipe.
                         if name in recipe:
                             write(ROOT / 'sandbox' / name, recipe[name], 0o755 if name.endswith('.sh') else 0o644)

@@ -259,11 +259,11 @@ Terminals opened in a session run in that session's container. Terminals without
 
 ### Sleep, wake, close
 
-- A thread's container is created on its first launch. A thread that is idle for 30 minutes sleeps: its agent stops and so does its container (`docker stop`). Files in the mounts stay, and so does the rest of the container's filesystem. A session's open terminal keeps its container running while the agent sleeps.
+- A thread's container is created on its first launch. A thread that is idle for 30 minutes sleeps: its agent stops and so does its container (`docker stop`). Files in the mounts stay, and so does the rest of the container's filesystem. A session's open terminal keeps its container running while the agent sleeps; it stops once that terminal closes.
 - The next prompt starts the same container again and resumes the conversation.
 - Close or archive removes it (`docker rm -f`), along with anything outside the mounts.
 - At Core start, every labelled container is stopped, and those whose thread is closed or archived are removed. At Core shutdown some containers may stop and others keep running; the next start clears them either way.
-- Limits, image and mounts are set when a container is created. Each container carries a hash of them; a stopped container whose settings changed (a new image after an upgrade, new limits) is made again on its next start. A running one keeps its own until it stops, at the latest when its session sleeps or Core restarts. Making it again drops what the agent installed outside its folders (for example with `apt`); project files and the agent home stay.
+- Limits, image and mounts are set when a container is created. Each container carries a hash of them; a stopped container whose settings changed (a new image after an upgrade, new limits) is made again on its next start. A running one keeps its own until it stops, at the latest when its session sleeps or Core restarts. Making it again drops anything written outside the mounts; project files and the agent home, where agents install their tools, stay.
 
 ### What does not work, or is unverified
 

@@ -266,9 +266,15 @@ it.each([
     if (sandbox) {
       expect(prompt).toContain("cloud-computer-use");
       expect(prompt).not.toContain("It has no virtual desktop");
+      // Its own container on the user's server: no sudo there, so tools go in the home folder.
+      expect(prompt).toContain("runs in its own container on the user's own Core server");
+      expect(prompt).toContain("This container has no sudo.");
+      expect(prompt).not.toContain("sudo -n true");
     } else {
       expect(prompt).not.toContain("cloud-computer-use");
       expect(prompt).toContain("It has no virtual desktop");
+      expect(prompt).toContain("sudo -n true");
+      expect(prompt).not.toContain("This container has no sudo.");
     }
   } finally {
     service.stop(); core.closeAllConnections(); await new Promise<void>(resolve => core.close(() => resolve())); await harness.cleanup();

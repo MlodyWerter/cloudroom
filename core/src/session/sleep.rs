@@ -660,7 +660,7 @@ impl Manager {
     /// After a session's agent stopped, its container stops while the session sleeps (files stay), and goes once the
     /// session is closed or archived. In the background, after any `ensure` already waiting: a session starting
     /// again by then keeps its container running.
-    pub(super) fn settle_container(self: &Arc<Self>, id: &str) {
+    pub(crate) fn settle_container(self: &Arc<Self>, id: &str) {
         let Some(sandbox) = self.sandbox().cloned() else {
             return;
         };

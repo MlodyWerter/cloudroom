@@ -457,11 +457,11 @@ class UpgradePreviewTests(unittest.TestCase):
         update = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(update)
         removed = []
-        listed = 'cloudroom-sandbox:0.1.135\ncloudroom-sandbox:0.1.136\ncloudroom-sandbox:0.1.137\n'
+        listed = 'localhost/cloudroom-sandbox:0.1.134\ncloudroom-sandbox:0.1.135\ncloudroom-sandbox:0.1.136\ncloudroom-sandbox:0.1.137\n'
         with patch.object(update, 'run', lambda *a, **_: listed), \
                 patch.object(update.subprocess, 'run', lambda args, **_: removed.append(args[-1])):
             update.prune_images('docker', {'cloudroom-sandbox:0.1.137', 'cloudroom-sandbox:0.1.136'})
-        self.assertEqual(removed, ['cloudroom-sandbox:0.1.135'])
+        self.assertEqual(removed, ['cloudroom-sandbox:0.1.134', 'cloudroom-sandbox:0.1.135'])
 
     def test_verify_waits_while_the_core_loads_history(self):
         spec = importlib.util.spec_from_file_location('updater', Path(__file__).resolve().parents[1] / 'install/update.py')
