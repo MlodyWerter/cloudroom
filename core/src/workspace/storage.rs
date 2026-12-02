@@ -84,7 +84,8 @@ impl Sandbox {
             && self.pids.is_none_or(|pids| pids > 0)
             && word(&self.network)
             && self.network != "host"
-            && !self.network.starts_with("container:");
+            // `host`, `container:…`, Podman's `ns:…`: anything naming another namespace shares its ports again.
+            && !self.network.contains(':');
         if !valid {
             return Err(io::Error::other("invalid sandbox policy"));
         }

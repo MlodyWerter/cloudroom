@@ -337,7 +337,8 @@ fn wrap(command: &Command, id: &str) -> Command {
     let mut wrapped = Command::new("/bin/sh");
     wrapped
         .args(["-c", WRAPPER, &format!("{WRAPPED}{id}")])
-        .arg(own.get_program())
+        // The harness, not the wrapper, may be a link into an npm package that only its package is mounted for.
+        .arg(super::sandbox::program(own.get_program()))
         .args(own.get_args())
         .env_clear();
     for (name, value) in own.get_envs() {
@@ -442,6 +443,13 @@ impl Workload {
             }
         };
         as_agent(command, uid, gid, directory, !policy.agent_sudo)
+    }
+    /// The session container this workload runs in, if any.
+    pub fn container(&self) -> Option<&str> {
+        match &self.group {
+            Group::Container(exec) => Some(&exec.container.name),
+            _ => None,
+        }
     }
     pub fn paused(&self) -> watch::Receiver<bool> {
         self.paused.subscribe()

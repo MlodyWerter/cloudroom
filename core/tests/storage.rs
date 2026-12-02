@@ -121,6 +121,10 @@ fn storage_reads_an_optional_sandbox() {
             "invalid sandbox policy",
         ),
         (
+            r#"{"engine":"podman","image":"i","network":"ns:/proc/1/ns/net"}"#,
+            "invalid sandbox policy",
+        ),
+        (
             r#"{"engine":"docker","image":"-i"}"#,
             "invalid sandbox policy",
         ),

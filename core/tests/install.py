@@ -187,7 +187,7 @@ class InstallerTests(unittest.TestCase):
         options = installer.sandbox_options(['--sandbox', 'docker', '--sandbox-memory', '2g', '--sandbox-cpus', '2',
                                              '--sandbox-pids', '1024'])
         installer.setup_storage(self.directory, service, agent, options)
-        build = [str(installer.SANDBOX_ROOT / 'build.sh'), 'docker', 'cloudroom-sandbox:test', '1001', '1001']
+        build = [str(installer.SANDBOX_ROOT / 'build.sh'), 'docker', 'cloudroom-sandbox:test', '1001', '1001', agent.pw_dir]
         self.assertEqual(self.calls, [['usermod', '--append', '--groups', 'docker', 'cloudroom'],
                                       ['runuser', '-u', 'cloudroom', '--', 'docker', 'info', '--format', '{{json .}}'],
                                       ['runuser', '-u', 'cloudroom', '--', *build]])
@@ -260,7 +260,15 @@ class SandboxImageTests(unittest.TestCase):
         result, args = self.build('docker', 'cloudroom-sandbox:1.2.3', '1001', '1002')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(args, ['build', '--pull', '--tag', 'cloudroom-sandbox:1.2.3', '--build-arg', 'AGENT_UID=1001',
-                                '--build-arg', 'AGENT_GID=1002', str(Path(__file__).resolve().parents[1] / 'install/sandbox')])
+                                '--build-arg', 'AGENT_GID=1002', '--build-arg', 'AGENT_HOME=/home/cloudroom-agent',
+                                str(Path(__file__).resolve().parents[1] / 'install/sandbox')])
+        # The host's own agent home, so passwd in the container names the mounted one.
+        result, args = self.build('docker', 'cloudroom-sandbox:1.2.3', '1001', '1002', '/srv/cloudroom/agent')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('AGENT_HOME=/srv/cloudroom/agent', args)
+        result, _ = self.build('docker', 'cloudroom-sandbox:1.2.3', '1001', '1002', 'relative home')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('absolute path', result.stderr)
         for arguments, options, message in [
             (('docker', 'cloudroom-sandbox:1.2.3', '1001', '1002'), {'engine': False}, 'docker is not installed'),
             (('docker', 'cloudroom-sandbox:1.2.3', '1001', '1002'), {'usable': False}, 'cannot use it'),
@@ -423,7 +431,8 @@ class UpgradePreviewTests(unittest.TestCase):
             with patch.object(update, 'ROOT', root), patch.object(update, 'POLICY', policy), \
                     patch.object(update, 'run', lambda *a, **_: calls.append(a)), \
                     patch.object(update, 'write', lambda path, data, mode: path.write_bytes(data)), \
-                    patch.object(update.os, 'fchown', lambda *_: None):
+                    patch.object(update.os, 'fchown', lambda *_: None), \
+                    patch.object(update.pwd, 'getpwuid', lambda uid: SimpleNamespace(pw_dir=f'/srv/agent-{uid}')):
                 manifest = {'version': '0.1.137'}
                 self.assertIsNone(update.sandbox_image(stage, manifest))
                 self.assertEqual(calls, [])
@@ -432,7 +441,7 @@ class UpgradePreviewTests(unittest.TestCase):
                 new = update.sandbox_image(stage, manifest)
                 self.assertEqual(new['sandbox'], {'engine': 'docker', 'image': 'cloudroom-sandbox:0.1.137', 'pids': 512})
                 self.assertEqual(calls, [('runuser', '-u', 'cloudroom', '--', str(root / 'sandbox' / 'build.sh'), 'docker',
-                                          'cloudroom-sandbox:0.1.137', '1001', '1002')])
+                                          'cloudroom-sandbox:0.1.137', '1001', '1002', '/srv/agent-1001')])
                 self.assertEqual((root / 'sandbox' / 'Dockerfile').read_text(), 'Dockerfile')
                 update.write_policy(new)
                 self.assertEqual(json.loads(policy.read_text()), new)
@@ -442,6 +451,17 @@ class UpgradePreviewTests(unittest.TestCase):
                 calls.clear()
                 update.sandbox_image(stage, manifest)
                 self.assertEqual(calls, [])
+
+    def test_upgrade_keeps_only_the_new_and_previous_sandbox_images(self):
+        spec = importlib.util.spec_from_file_location('updater', Path(__file__).resolve().parents[1] / 'install/update.py')
+        update = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(update)
+        removed = []
+        listed = 'cloudroom-sandbox:0.1.135\ncloudroom-sandbox:0.1.136\ncloudroom-sandbox:0.1.137\n'
+        with patch.object(update, 'run', lambda *a, **_: listed), \
+                patch.object(update.subprocess, 'run', lambda args, **_: removed.append(args[-1])):
+            update.prune_images('docker', {'cloudroom-sandbox:0.1.137', 'cloudroom-sandbox:0.1.136'})
+        self.assertEqual(removed, ['cloudroom-sandbox:0.1.135'])
 
     def test_verify_waits_while_the_core_loads_history(self):
         spec = importlib.util.spec_from_file_location('updater', Path(__file__).resolve().parents[1] / 'install/update.py')

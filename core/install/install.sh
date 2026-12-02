@@ -118,7 +118,7 @@ EOF
 chown cloudroom:cloudroom $ETC/core.env
 python3 $LIB/configure.py --storage-only $ETC ${sandbox:+--sandbox "$sandbox"} ||
   fail "the disk policy or sandbox is not set up. Fix the error above, then run:
-  sudo python3 $LIB/configure.py --storage-only $ETC ${sandbox:+--sandbox $sandbox} && sudo systemctl enable --now cloudroom"
+  sudo python3 $LIB/configure.py --storage-only $ETC ${sandbox:+--sandbox $sandbox} && sudo python3 $LIB/previews.py --tunnel /var/lib/cloudroom/history && sudo systemctl daemon-reload && sudo systemctl enable --now cloudroom"
 # Mac access, secret requests, and previews, with no new account and no SSH changes. Core still runs without them.
 python3 $LIB/previews.py --tunnel /var/lib/cloudroom/history >/dev/null ||
   echo 'Warning: Mac access, secret requests, and previews are not set up. Upgrading Core retries this.' >&2

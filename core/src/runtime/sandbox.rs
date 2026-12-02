@@ -97,6 +97,20 @@ pub fn run_args(sandbox: &Sandbox, policy: &Policy, config: &Config, session: &s
         args.extend(["--pids-limit".into(), pids.to_string()]);
     }
     args.extend(["--network".into(), sandbox.network.clone()]);
+    // The mounts are the host's own folders without user remapping: root in the container could leave a setuid-root
+    // file or a device node there. No capabilities and no new privileges keep everything in it the agent's uid.
+    // A missing image is an error to fix, never a registry pull (or Podman's short-name search) on a launch.
+    args.extend(
+        [
+            "--cap-drop",
+            "ALL",
+            "--security-opt",
+            "no-new-privileges",
+            "--pull",
+            "never",
+        ]
+        .map(String::from),
+    );
     // Same path inside as outside, so every path Core hands the agent stays true. A path already inside a mount
     // as writable (or both read-only) is covered: the engine refuses the same destination twice.
     let mut mounts: Vec<(PathBuf, bool)> = Vec::new();
@@ -172,6 +186,9 @@ pub fn run_args(sandbox: &Sandbox, policy: &Policy, config: &Config, session: &s
     args.splice(7..7, ["--label".into(), settings]);
     args
 }
+
+/// The longest any engine command may take. `run` never pulls (`--pull=never`), so none waits on a registry.
+const ENGINE_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// State, host PID and settings of a container.
 const INSPECT: &str =
@@ -371,18 +388,6 @@ pub async fn pause(sandbox: &Sandbox, container: &Container, paused: bool) -> io
     }
 }
 
-/// SIGKILLs every process but `init` by host PID. Synchronous, for `Workload::terminate` and `Drop`.
-pub fn kill(container: &Container) -> io::Result<()> {
-    unsafe extern "C" {
-        fn kill(pid: i32, signal: i32) -> i32;
-    }
-    for pid in pids(container)? {
-        // One already gone is what we wanted.
-        unsafe { kill(pid, 9) };
-    }
-    Ok(())
-}
-
 /// Stops the session's container (`stop`), when it exists: the session sleeps. Its files stay.
 pub async fn stop(sandbox: &Sandbox, session: &str) -> io::Result<()> {
     missing_is_done(engine(sandbox, ["stop", "-t", "5", &name(session)]).await)
@@ -452,16 +457,24 @@ where
     S: AsRef<std::ffi::OsStr>,
 {
     let mut command = base(sandbox)?;
-    command.args(args).stdin(Stdio::null());
+    command.args(args).stdin(Stdio::null()).kill_on_drop(true);
     let verb = command
         .as_std()
         .get_args()
         .next()
         .map(|verb| verb.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let output = command
-        .output()
+    // A hung engine (an upgrade, a wedged containerd) must not hold a launch's startup permit and session lock for
+    // ever: the CLI is killed and the launch fails with a reason.
+    let output = tokio::time::timeout(ENGINE_TIMEOUT, command.output())
         .await
+        .map_err(|_| {
+            io::Error::other(format!(
+                "{} {verb}: no answer within {}s",
+                sandbox.engine,
+                ENGINE_TIMEOUT.as_secs()
+            ))
+        })?
         .map_err(|e| io::Error::other(format!("{} {verb}: {e}", sandbox.engine)))?;
     if output.status.success() {
         return Ok(String::from_utf8_lossy(&output.stdout).into_owned());
@@ -502,7 +515,7 @@ fn base(sandbox: &Sandbox) -> io::Result<Command> {
 /// A link in a system folder into an npm package (`/usr/local/bin/codex`) isn't mounted: `run_args` mounts the
 /// package, so run its script. Only that case: any other program (`/bin/sh`, a link to `/usr/bin/dash`) is the
 /// image's own and keeps its path, which process tracking matches (linux.rs `wrapped`).
-fn program(program: &std::ffi::OsStr) -> std::ffi::OsString {
+pub(crate) fn program(program: &std::ffi::OsStr) -> std::ffi::OsString {
     let path = Path::new(program);
     match fs::canonicalize(path) {
         Ok(target)
@@ -762,6 +775,12 @@ esac
             "1024",
             "--network",
             "bridge",
+            "--cap-drop",
+            "ALL",
+            "--security-opt",
+            "no-new-privileges",
+            "--pull",
+            "never",
             "-v",
             &format!("{0}:{0}", path("home/project")),
             "-v",
@@ -807,7 +826,21 @@ esac
             ..sandbox()
         };
         let args = run_args(&bare, policy, &config, "s1");
-        assert_eq!(args[9..13], strings(&["--cpus", "2", "--network", "none"]));
+        assert_eq!(
+            args[9..19],
+            strings(&[
+                "--cpus",
+                "2",
+                "--network",
+                "none",
+                "--cap-drop",
+                "ALL",
+                "--security-opt",
+                "no-new-privileges",
+                "--pull",
+                "never"
+            ])
+        );
         // The agent home is the repository's default: one mount, not two for the same destination.
         let config = Config {
             repository: dir.join("home"),

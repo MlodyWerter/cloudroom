@@ -475,6 +475,16 @@ impl Terminals {
         })
     }
 
+    /// Whether a terminal still open runs in this session container: its sleep then leaves the container running, as
+    /// a terminal on the host outlives its agent's sleep.
+    pub fn in_container(&self, name: &str) -> bool {
+        self.open.lock().unwrap().values().any(|t| {
+            t.output.lock().unwrap().exit.is_none()
+                && (t.group.lock().unwrap().as_ref()).and_then(|group| group.container())
+                    == Some(name)
+        })
+    }
+
     pub fn summary(&self) -> Value {
         let open = self.open.lock().unwrap();
         let running = open
@@ -569,6 +579,13 @@ async fn attach(
             if let (Some(policy), Some(session)) = (config.storage.as_mut(), &input.session)
                 && policy.sandbox.is_some()
             {
+                // On a full disk the guard has paused the container: starting it here would wake what filled it.
+                if manager.storage.blocks() {
+                    return refuse(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "The disk is nearly full, so this session's container is paused. Free space, then open the terminal again.",
+                    );
+                }
                 // Through the manager: the session's own folder, and ordered against its sleep's stop.
                 match manager.ensure_container(session).await {
                     Ok(container) => policy.scope = container,

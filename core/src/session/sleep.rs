@@ -611,6 +611,11 @@ impl Containers {
         let mut running = self.running.lock().unwrap();
         running.insert(container.session.clone(), container);
     }
+
+    #[cfg(test)]
+    pub(crate) fn forget(&self, session: &str) {
+        self.running.lock().unwrap().remove(session);
+    }
 }
 
 const CGROUPS: &str = "/sys/fs/cgroup";
@@ -674,6 +679,10 @@ impl Manager {
                 }
                 s.archived || s.close_request.is_some() || s.state == SessionState::Closed
             };
+            // A sleeping session's open terminal keeps its container, and what runs in it, until it closes.
+            if !remove && manager.terminals.in_container(&sandbox::name(&id)) {
+                return;
+            }
             containers.running.lock().unwrap().remove(&id);
             let result = if remove {
                 sandbox::remove(&sandbox, &id).await

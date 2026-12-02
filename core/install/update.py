@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import pwd
 import re
 import shlex
 import shutil
@@ -211,8 +212,20 @@ def sandbox_image(stage, manifest):
     if entry.get('image') != image:
         uid, gid = policy['agent_uid'], policy['agent_gid']
         run('runuser', '-u', 'cloudroom', '--', str(ROOT / 'sandbox' / 'build.sh'), entry['engine'], image,
-            str(uid), str(gid), cwd='/', timeout=1800)
+            str(uid), str(gid), pwd.getpwuid(uid).pw_dir, cwd='/', timeout=1800)
     return {**policy, 'sandbox': {**entry, 'image': image}}
+
+
+def prune_images(engine, keep):
+    """Each upgrade builds an image of about a gigabyte on the disk the guard watches: keep this release's and the one
+    a rollback needs. The engine refuses one a stopped container still uses; it goes once that container is made
+    again."""
+    listed = run('runuser', '-u', 'cloudroom', '--', engine, 'image', 'ls', 'cloudroom-sandbox',
+                 '--format', '{{.Repository}}:{{.Tag}}', cwd='/')
+    for tag in listed.split():
+        if tag.startswith('cloudroom-sandbox:') and tag not in keep:
+            subprocess.run(['runuser', '-u', 'cloudroom', '--', engine, 'image', 'rm', tag], cwd='/',
+                           capture_output=True, timeout=300)
 
 
 def write_policy(policy):
@@ -418,6 +431,9 @@ def upgrade(stage, manifest):
         return record(target=target, result='waiting', reason=reason)
     notes = []
     optional('Claude Code', lambda: ensure_claude(values), notes)  # Before the gate: users wait only for the swap.
+    # The recipe and image in place now, which a rollback restores and the next success keeps.
+    recipe = {name: (ROOT / 'sandbox' / name).read_bytes() for name in SANDBOX_FILES if (ROOT / 'sandbox' / name).is_file()}
+    kept = (json.loads(POLICY.read_text()).get('sandbox') or {}).get('image') if POLICY.is_file() else None
     built = []  # Before the gate too; a failed build keeps the old image.
     optional('sandbox image', lambda: built.append(sandbox_image(stage, manifest)), notes)
     sandbox = built[0] if built else None
@@ -455,6 +471,11 @@ def upgrade(stage, manifest):
                         write(ROOT / name, (backup / name).read_bytes(), 0o755 if name == 'cloudroom' else 0o644)
                 if sandbox:
                     write_policy(json.loads((backup / POLICY.name).read_text()))
+                    for name in SANDBOX_FILES:  # A later configure.py --sandbox builds the old release's recipe.
+                        if name in recipe:
+                            write(ROOT / 'sandbox' / name, recipe[name], 0o755 if name.endswith('.sh') else 0o644)
+                        else:
+                            (ROOT / 'sandbox' / name).unlink(missing_ok=True)
                 verify(values, before, old, [], start())
                 record(target=target, result='rolled_back', error=str(error)[:500], backup=str(backup))
             except Exception as recovery:
@@ -462,6 +483,9 @@ def upgrade(stage, manifest):
             sys.exit(1)
     finally:
         gate(values, False)
+    if sandbox:
+        optional('old sandbox images', lambda: prune_images(sandbox['sandbox']['engine'],
+                                                             {sandbox['sandbox']['image'], kept}), notes)
     record(target=target, result='updated', previous=old[:12], backup=str(backup), notes=notes)
     prune(stage)
 

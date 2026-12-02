@@ -73,7 +73,7 @@ Core refuses to start with a policy that breaks any of these:
 - `cgroup_root` must be set. Core keeps its own launches in the delegated cgroup beside the containers, so a sandbox cannot be combined with the [container mode](#containers) above (`"cgroup_root": null`).
 - `engine` is exactly `docker` or `podman`.
 - Every value goes on the engine's command line, so `image` and `network` must be non-empty, must not start with `-`, and may hold only visible ASCII without `=` or spaces. `memory` must match the form above.
-- `network` is never `host` and never `container:…`: either would share the host's (or another container's) ports and abstract sockets with the agent again.
+- `network` is never `host` and never contains `:` (`container:…`, Podman's `ns:…`): each would share the host's (or another container's) ports and abstract sockets with the agent again.
 - `cpus` must be finite and above 0, and `pids` above 0.
 - Unknown keys in `sandbox` are an error, so a misspelled limit never silently turns off.
 

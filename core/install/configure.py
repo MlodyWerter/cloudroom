@@ -136,7 +136,7 @@ def setup_sandbox(sandbox, service, agent):
     if engine == 'podman' and json.loads(check.stdout).get('host', {}).get('security', {}).get('rootless', True):
         raise SandboxError('Podman is rootless for cloudroom; give it the rootful service as described in configure.py')
     image = f'cloudroom-sandbox:{installed_version()}'
-    subprocess.run([*as_service, str(SANDBOX_ROOT / 'build.sh'), engine, image, str(agent.pw_uid), str(agent.pw_gid)],
+    subprocess.run([*as_service, str(SANDBOX_ROOT / 'build.sh'), engine, image, str(agent.pw_uid), str(agent.pw_gid), agent.pw_dir],
                    cwd='/', check=True)
     return {'engine': engine, 'image': image, **{k: v for k, v in sandbox.items() if k != 'engine'}, 'network': 'bridge'}
 

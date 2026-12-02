@@ -288,6 +288,8 @@ async fn sleep_stops_the_container_and_wake_resumes_the_same_one() {
     result.unwrap();
 }
 
+/// Calls `clear`, which stops every `cloudroom.session` container on this engine and removes all but this test's
+/// kept one. Never run it on a machine whose Core runs sessions in containers: it would end and delete theirs.
 #[tokio::test]
 #[ignore]
 async fn restart_cleanup_stops_and_removes_what_is_no_longer_a_live_session() {

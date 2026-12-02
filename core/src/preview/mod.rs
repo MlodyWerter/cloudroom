@@ -509,6 +509,22 @@ impl Previews {
         let engine = self.engine.as_deref().ok_or(conflict(CONTAINER_GONE))?;
         Ok((container_address(engine, &container.name).await?, port).into())
     }
+    /// From the agent socket: a thread in a container reads and closes only its own container's previews, never
+    /// another thread's on the same port. Host callers see every preview, as before.
+    fn own(&self, port: u16, caller: Option<i32>) -> Result<()> {
+        let Some(caller) = caller.and_then(|pid| self.containers.of_process(pid)) else {
+            return Ok(());
+        };
+        let owner = (self.saved.lock().unwrap().previews.get(&port))
+            .and_then(|entry| entry.container.clone());
+        match owner {
+            Some(owner) if owner != caller.session => Err(Failure(
+                StatusCode::NOT_FOUND,
+                format!("Port {port} has no preview from this thread"),
+            )),
+            _ => Ok(()),
+        }
+    }
     /// From the agent socket: `container` is the caller's, when it runs in a thread's container.
     pub async fn register(&self, port: u16, container: Option<&Container>) -> Result<Value> {
         let address = self.port_allowed(port, container).await?;
@@ -522,6 +538,18 @@ impl Previews {
                 )
             })?;
         let session = container.map(|c| c.session.clone());
+        // Each container has its own ports, so two threads may both serve 5173: the first keeps the preview while its
+        // container runs, rather than losing it (and its open tabs) to the second.
+        let owner = (self.saved.lock().unwrap().previews.get(&port))
+            .and_then(|entry| entry.container.clone());
+        if let Some(owner) = owner.filter(|owner| Some(owner) != session.as_ref())
+            && self.containers.get(&owner).is_some()
+        {
+            return Err(Failure(
+                StatusCode::CONFLICT,
+                format!("Port {port} is another thread's preview. Serve this one on another port."),
+            ));
+        }
         // The same port served from somewhere else is a new preview: its tunnels go, its URL is new.
         let moved = (self.saved.lock().unwrap().previews.get(&port))
             .is_some_and(|entry| entry.container != session);
@@ -894,6 +922,7 @@ async fn local_get(
     RoutePath(port): RoutePath<u16>,
 ) -> Result<Json<Value>> {
     local_auth(&p, peer)?;
+    p.own(port, peer.1)?;
     Ok(Json(p.view(port)?))
 }
 async fn local_close(
@@ -902,6 +931,7 @@ async fn local_close(
     RoutePath(port): RoutePath<u16>,
 ) -> Result<Json<Value>> {
     local_auth(&p, peer)?;
+    p.own(port, peer.1)?;
     Ok(Json(p.close(port)?))
 }
 
@@ -1076,10 +1106,22 @@ fn container_listener(init: i32, port: u16, uid: u32) -> Result<()> {
     if !wildcard.is_empty() && wildcard.iter().all(|owner| **owner == uid) {
         return Ok(());
     }
-    if wildcard.is_empty() && !loopback.is_empty() {
+    // `localhost` may resolve to ::1 (Vite does): loopback too. Only here: a host preview keeps its own rules.
+    let ipv6_loopback = fs::read_to_string(format!("/proc/{init}/net/tcp6")).is_ok_and(|table| {
+        table.lines().skip(1).any(|line| {
+            let fields: Vec<_> = line.split_whitespace().collect();
+            fields.len() > 3
+                && fields[3] == "0A"
+                && fields[1].rsplit_once(':').is_some_and(|(address, number)| {
+                    address == "00000000000000000000000001000000"
+                        && u16::from_str_radix(number, 16).ok() == Some(port)
+                })
+        })
+    });
+    if wildcard.is_empty() && (!loopback.is_empty() || ipv6_loopback) {
         return Err(conflict(
-            "The server listens only on 127.0.0.1 inside this thread's container; start it on 0.0.0.0 (for example \
-             --host 0.0.0.0) so the preview can reach it",
+            "The server listens only on loopback (127.0.0.1 or ::1) inside this thread's container; start it on \
+             0.0.0.0 (for example --host 0.0.0.0) so the preview can reach it",
         ));
     }
     Err(conflict(
@@ -1399,7 +1441,25 @@ async fn a_preview_from_a_container_dials_the_containers_address() {
     assert_eq!(error.1, CONTAINER_GONE);
     previews.containers.insert(container.clone());
     previews.connect(port, &device).await.unwrap();
-    // The same port registered from the host is a new preview.
+    // Another thread's container, or the host, serving the same port while this container runs: refused, never a
+    // takeover of this thread's preview and its open tabs.
+    let other = Container {
+        session: "s2".into(),
+        name: "cloudroom-s2".into(),
+        ..container.clone()
+    };
+    for caller in [Some(&other), None] {
+        let error = previews.register(port, caller).await.unwrap_err();
+        assert!(error.1.contains("another thread's preview"), "{}", error.1);
+    }
+    assert_eq!(
+        previews.saved.lock().unwrap().previews[&port]
+            .container
+            .as_deref(),
+        Some("s1")
+    );
+    // Once that container stops (its session sleeps), the same port registered from the host is a new preview.
+    previews.containers.forget("s1");
     let host = previews.register(port, None).await.unwrap();
     assert_ne!(host["generation"], first["generation"]);
     assert_eq!(
